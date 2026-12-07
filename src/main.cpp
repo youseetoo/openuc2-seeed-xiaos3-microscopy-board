@@ -259,8 +259,10 @@ void handleNeopixel() {
 void handleMotor() {
     int n = server.arg("n").toInt();
     int s = server.arg("speed").toInt();
-    if      (n == 1) runMotor(0, s);
-    else if (n == 2) runMotor(1, s);
+    if (n == 1 || n == 2) {
+        motorJob[n - 1].active = false;  // cancel a pending serial timer
+        runMotor(n - 1, s);
+    }
     server.send(200, "text/plain", "Motor " + String(n) + " spd=" + String(s));
 }
 

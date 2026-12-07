@@ -40,7 +40,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 <header>
   <img src="/logo" alt="openUC2" onerror="this.style.display='none'">
-  <div class="htext"><h1>Microscope Controller</h1><p>XIAO ESP32S3 // openUC2 Platform</p></div>
+  <div class="htext"><h1>Microscope Controller</h1><p>XIAO ESP32 // openUC2 Platform</p></div>
 </header>
 <div class="sbar">
   <div class="badge">TOUCH 1: <span id="t1">idle</span></div>
@@ -61,14 +61,14 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <div class="card t">
     <h2>&#9632; Motor 1 - Focus</h2>
     <label>Speed / Direction <span class="val" id="m1v">0</span></label>
-    <input type="range" id="motor1" min="-255" max="255" value="0" oninput="document.getElementById('m1v').textContent=this.value">
+    <input type="range" id="motor1" min="-1023" max="1023" value="0" oninput="document.getElementById('m1v').textContent=this.value">
     <button class="t" onclick="sendMotor(1)">Set</button>
     <button class="s" onclick="stopMotor(1)">Stop</button>
   </div>
   <div class="card t">
     <h2>&#9632; Motor 2 - Stage</h2>
     <label>Speed / Direction <span class="val" id="m2v">0</span></label>
-    <input type="range" id="motor2" min="-255" max="255" value="0" oninput="document.getElementById('m2v').textContent=this.value">
+    <input type="range" id="motor2" min="-1023" max="1023" value="0" oninput="document.getElementById('m2v').textContent=this.value">
     <button class="t" onclick="sendMotor(2)">Set</button>
     <button class="s" onclick="stopMotor(2)">Stop</button>
   </div>
