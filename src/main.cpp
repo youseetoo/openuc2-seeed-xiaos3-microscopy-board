@@ -1,6 +1,6 @@
 /*
- * XIAO ESP32S3 Microscopy Board -- Webserver Controller
- * Features: Captive Portal, openUC2 brand UI, touch LED toggle
+ * XIAO ESP32S3/C3 Microscopy Board -- Webserver + UC2 Serial Controller
+ * Serial protocol mirrors uc2-esp32 JSON interface (115200 baud).
  */
 
 #include <Arduino.h>
@@ -9,6 +9,7 @@
 #include <DNSServer.h>
 #include <Wire.h>
 #include <Adafruit_NeoPixel.h>
+#include <ArduinoJson.h>
 #include "pins.h"
 #include "website.h"
 #include "image.h"
@@ -27,20 +28,76 @@ Adafruit_NeoPixel strip(NEOPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
 int     motor1Speed = 0, motor2Speed = 0;
 int     servo1Angle = 90, servo2Angle = 90;
-uint8_t npR = 0, npG = 50, npB = 0, npBrightness = 50;
+uint8_t npR = 0, npG = 0, npB = 0, npBrightness = 255;
 bool    ledOn = false;
 
+#ifndef NO_TOUCH
 static bool     prevT1 = false, prevT2 = false;
 static uint32_t lastT1 = 0, lastT2 = 0;
 static const uint32_t DEBOUNCE_MS = 300;
+#endif
 
-void setMotor(int chA, int chB, int spd) {
-    spd = constrain(spd, -255, 255);
-    if (spd >= 0) { ledcWrite(chA, spd); ledcWrite(chB, 0); }
-    else          { ledcWrite(chA, 0);   ledcWrite(chB, -spd); }
+// --- Motor timed-run state ---
+
+struct MotorJob {
+    int      speed;   // signed -1023..1023
+    uint32_t endMs;   // 0 = run forever
+    bool     active;
+};
+static MotorJob motorJob[2] = {};
+
+static const int MOTOR_CH_A[2] = { MOTOR_1_CH_A, MOTOR_2_CH_A };
+static const int MOTOR_CH_B[2] = { MOTOR_1_CH_B, MOTOR_2_CH_B };
+static const int MOTOR_DIR[2]  = { MOTOR_1_DIR,  MOTOR_2_DIR  };
+
+void runMotor(int id, int speed) {
+    speed = constrain(speed, -1023, 1023);
+    int pwm = abs(speed);
+    if (speed * MOTOR_DIR[id] >= 0) { ledcWrite(MOTOR_CH_A[id], pwm); ledcWrite(MOTOR_CH_B[id], 0); }
+    else                            { ledcWrite(MOTOR_CH_A[id], 0);   ledcWrite(MOTOR_CH_B[id], pwm); }
+    if (id == 0) motor1Speed = speed;
+    else         motor2Speed = speed;
+}
+
+void stopMotor(int id) {
+    ledcWrite(MOTOR_CH_A[id], 0);
+    ledcWrite(MOTOR_CH_B[id], 0);
+    motorJob[id].active = false;
+    if (id == 0) motor1Speed = 0;
+    else         motor2Speed = 0;
+}
+
+void checkMotorTimers() {
+    uint32_t now = millis();
+    for (int i = 0; i < 2; i++) {
+        if (motorJob[i].active && motorJob[i].endMs > 0 && now >= motorJob[i].endMs)
+            stopMotor(i);
+    }
+}
+
+// --- Servo ---
+
+// Servo pins double as laser 3/4. Both servo channels share one LEDC timer,
+// so the pair switches between 50 Hz servo mode and 1 kHz laser mode together.
+static bool servoPinsAsLaser = false;
+void setServo(int channel, int angle);
+
+void setServoPinsLaserMode(bool laser) {
+    if (servoPinsAsLaser == laser) return;
+    servoPinsAsLaser = laser;
+    ledcSetup(SERVO_CH_1, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
+    ledcSetup(SERVO_CH_2, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
+    if (laser) {
+        ledcWrite(SERVO_CH_1, 0);
+        ledcWrite(SERVO_CH_2, 0);
+    } else {
+        setServo(SERVO_CH_1, servo1Angle);
+        setServo(SERVO_CH_2, servo2Angle);
+    }
 }
 
 void setServo(int channel, int angle) {
+    setServoPinsLaserMode(false);
     angle = constrain(angle, 0, 180);
     long periodUs = 1000000L / SERVO_FREQ;
     long pulseUs  = map(angle, 0, 180, SERVO_US_MIN, SERVO_US_MAX);
@@ -48,11 +105,138 @@ void setServo(int channel, int angle) {
     ledcWrite(channel, (uint32_t)duty);
 }
 
+// --- NeoPixel ---
+
 void updateNeopixel() {
     strip.setBrightness(npBrightness);
     strip.setPixelColor(0, strip.Color(npR, npG, npB));
     strip.show();
 }
+
+// --- UC2 serial JSON protocol ---
+
+/*
+ * /motor_act
+ *   speed    : PWM magnitude 0-1023
+ *   position : on-time in ms; sign sets direction (neg = reverse)
+ *   isforever: 1 = run until next command stops it
+ *   isabs    : ignored — no encoder; position is always treated as on-time
+ * ponytail: isabs treated as rel — no encoder; true abs needs position feedback
+ */
+void handleMotorAct(JsonDocument &doc) {
+    JsonArray steppers = doc["motor"]["steppers"].as<JsonArray>();
+    for (JsonObject s : steppers) {
+        int id = s["stepperid"] | -1;
+        if (id < 0 || id > 1) continue;
+        int  spd       = constrain((int)(s["speed"] | 0), 0, 1023);
+        int  pos       = s["position"] | 0;
+        bool isforever = (s["isforever"] | 0) != 0;
+
+        if (isforever) {
+            int dir = (pos < 0) ? -1 : 1;  // position sign sets direction; default forward
+            motorJob[id] = { spd * dir, 0, true };
+            runMotor(id, spd * dir);
+        } else if (pos == 0 && !isforever) {
+            stopMotor(id);
+        } else {
+            int      dir = (pos >= 0) ? 1 : -1;
+            uint32_t dur = (uint32_t)abs(pos);
+            motorJob[id] = { spd * dir, millis() + dur, true };
+            runMotor(id, spd * dir);
+        }
+    }
+}
+
+/*
+ * /laser_act  — val 0-1023 PWM duty
+ *   laser 0 → NeoPixel white (val → brightness 0-255)
+ *   laser 1 → H-bridge 1 (IN1 = PWM, IN2 = low)
+ *   laser 2 → H-bridge 2 (IN1 = PWM, IN2 = low)
+ *   laser 3 → servo_1 pin (D7)   laser 4 → servo_2 pin (D8)
+ *   {"task":"/laser_act","laser":{"laserval":[{"pin":1,"val":512}]},"qid":1}
+ */
+void handleLaserAct(JsonDocument &doc) {
+    JsonArray laserval = doc["laser"]["laserval"].as<JsonArray>();
+    for (JsonObject lv : laserval) {
+        int pin = lv["pin"] | -1;
+        int val = constrain((int)(lv["val"] | 0), 0, 1023);
+        if (pin == 0) {
+            strip.setBrightness((uint8_t)map(val, 0, 1023, 0, 255));
+            if (val > 0) strip.fill(strip.Color(255, 255, 255));
+            else         strip.clear();
+            strip.show();
+            ledOn = val > 0;
+        } else if (pin == 1 || pin == 2) {
+            int id = pin - 1;
+            motorJob[id].active = false;
+            ledcWrite(MOTOR_CH_A[id], val);
+            ledcWrite(MOTOR_CH_B[id], 0);
+        } else if (pin == 3 || pin == 4) {
+            setServoPinsLaserMode(true);
+            ledcWrite(pin == 3 ? SERVO_CH_1 : SERVO_CH_2, val);
+        }
+    }
+}
+
+/*
+ * /ledarr_act
+ *   action "off"    : all LEDs off
+ *   action "fill"   : fill strip with r,g,b
+ *   action "single" : set ledIndex to r,g,b
+ */
+void handleLedarrAct(JsonDocument &doc) {
+    strip.setBrightness(255);  // serial path always full range
+    const char* action = doc["led"]["action"] | "";
+    if (strcmp(action, "off") == 0) {
+        strip.clear();
+        strip.show();
+        ledOn = false;
+    } else if (strcmp(action, "fill") == 0) {
+        uint8_t r = doc["led"]["r"] | 0;
+        uint8_t g = doc["led"]["g"] | 0;
+        uint8_t b = doc["led"]["b"] | 0;
+        npR = r; npG = g; npB = b;
+        for (int i = 0; i < NEOPIXELS; i++)
+            strip.setPixelColor(i, strip.Color(r, g, b));
+        strip.show();
+        ledOn = true;
+    } else if (strcmp(action, "single") == 0) {
+        int     idx = doc["led"]["ledIndex"] | 0;
+        uint8_t r   = doc["led"]["r"] | 0;
+        uint8_t g   = doc["led"]["g"] | 0;
+        uint8_t b   = doc["led"]["b"] | 0;
+        if (idx >= 0 && idx < NEOPIXELS)
+            strip.setPixelColor(idx, strip.Color(r, g, b));
+        strip.show();
+    }
+}
+
+static String serialBuf;
+
+void processSerial() {
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n') {
+            serialBuf.trim();
+            if (serialBuf.length() > 0) {
+                JsonDocument doc;
+                if (!deserializeJson(doc, serialBuf)) {
+                    const char* task = doc["task"] | "";
+                    int qid = doc["qid"] | 0;
+                    if      (strcmp(task, "/motor_act")  == 0) handleMotorAct(doc);
+                    else if (strcmp(task, "/ledarr_act") == 0) handleLedarrAct(doc);
+                    else if (strcmp(task, "/laser_act")  == 0) handleLaserAct(doc);
+                    Serial.printf("{\"task\":\"%s\",\"qid\":%d,\"return\":1}\n", task, qid);
+                }
+            }
+            serialBuf = "";
+        } else {
+            serialBuf += c;
+        }
+    }
+}
+
+// --- HTTP handlers ---
 
 void handleRoot() { server.send_P(200, "text/html", INDEX_HTML); }
 
@@ -75,8 +259,8 @@ void handleNeopixel() {
 void handleMotor() {
     int n = server.arg("n").toInt();
     int s = server.arg("speed").toInt();
-    if (n == 1) { motor1Speed = s; setMotor(MOTOR_1_CH_A, MOTOR_1_CH_B, s); }
-    else if (n == 2) { motor2Speed = s; setMotor(MOTOR_2_CH_A, MOTOR_2_CH_B, s); }
+    if      (n == 1) runMotor(0, s);
+    else if (n == 2) runMotor(1, s);
     server.send(200, "text/plain", "Motor " + String(n) + " spd=" + String(s));
 }
 
@@ -89,8 +273,12 @@ void handleServo() {
 }
 
 void handleStatus() {
+#ifndef NO_TOUCH
     bool t1 = touchRead(TOUCH_PIN_1) > TOUCH_THRESHOLD;
     bool t2 = touchRead(TOUCH_PIN_2) > TOUCH_THRESHOLD;
+#else
+    bool t1 = false, t2 = false;
+#endif
     String ip = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
     server.send(200, "application/json",
         "{\"touch1\":" + String(t1 ? "true" : "false") +
@@ -122,6 +310,7 @@ void handleCaptive() {
     server.send(302, "text/plain", "");
 }
 
+#ifndef NO_TOUCH
 void checkTouchToggle() {
     uint32_t now = millis();
     bool cur1 = touchRead(TOUCH_PIN_1) > TOUCH_THRESHOLD;
@@ -141,14 +330,15 @@ void checkTouchToggle() {
     prevT1 = cur1;
     prevT2 = cur2;
 }
+#endif
 
 void setup() {
     Serial.begin(115200);
     delay(500);
-    Serial.println("\n=== openUC2 XIAO ESP32S3 Boot ===");
+    Serial.println("\n=== openUC2 XIAO Boot ===");
     strip.begin();
-    strip.setBrightness(30);
-    strip.setPixelColor(0, strip.Color(255, 255, 255));
+    strip.setBrightness(255);
+    strip.clear();
     strip.show();
     ledcSetup(MOTOR_1_CH_A, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_1_IN1, MOTOR_1_CH_A);
     ledcSetup(MOTOR_1_CH_B, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_1_IN2, MOTOR_1_CH_B);
@@ -191,14 +381,16 @@ void setup() {
     server.on("/ncsi.txt",            HTTP_GET, handleRoot);
     server.onNotFound(handleCaptive);
     server.begin();
-    Serial.println("HTTP server started");
-    strip.setPixelColor(0, strip.Color(255, 255, 255));
-    strip.show();
+    Serial.println("HTTP server + UC2 serial ready");
 }
 
 void loop() {
     dnsServer.processNextRequest();
     server.handleClient();
+#ifndef NO_TOUCH
     checkTouchToggle();
+#endif
+    processSerial();
+    checkMotorTimers();
     delay(2);
 }
