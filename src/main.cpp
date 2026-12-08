@@ -43,6 +43,7 @@ struct MotorJob {
     int      speed;   // signed -1023..1023
     uint32_t endMs;   // 0 = run forever
     bool     active;
+    int      qid;     // reported when the job finishes
 };
 static MotorJob motorJob[2] = {};
 
@@ -50,7 +51,43 @@ static const int MOTOR_CH_A[2] = { MOTOR_1_CH_A, MOTOR_2_CH_A };
 static const int MOTOR_CH_B[2] = { MOTOR_1_CH_B, MOTOR_2_CH_B };
 static const int MOTOR_DIR[2]  = { MOTOR_1_DIR,  MOTOR_2_DIR  };
 
+// "position" is signed on-time in ms since boot (no encoders)
+static int32_t  motorPos[2]   = {};
+static uint32_t motorSince[2] = {};
+
+// Call before every speed change: books the time run at the old speed.
+void updateMotorPos(int id) {
+    uint32_t now = millis();
+    int speed = id == 0 ? motor1Speed : motor2Speed;
+    if (speed > 0) motorPos[id] += now - motorSince[id];
+    if (speed < 0) motorPos[id] -= now - motorSince[id];
+    motorSince[id] = now;
+}
+
+// uc2-esp32 framing: ++ / json / --
+void reply(const JsonDocument &doc) {
+    Serial.print("++\n");
+    serializeJson(doc, Serial);
+    Serial.print("\n--\n");
+}
+
+void addStepper(JsonArray steppers, int id) {
+    updateMotorPos(id);
+    JsonObject s = steppers.add<JsonObject>();
+    s["stepperid"] = id;
+    s["position"]  = motorPos[id];
+    s["isDone"]    = motorJob[id].active ? 0 : 1;
+}
+
+void sendMotorDone(int id, int qid) {
+    JsonDocument out;
+    addStepper(out["steppers"].to<JsonArray>(), id);
+    out["qid"] = qid;
+    reply(out);
+}
+
 void runMotor(int id, int speed) {
+    updateMotorPos(id);
     speed = constrain(speed, -1023, 1023);
     int pwm = abs(speed);
     if (speed * MOTOR_DIR[id] >= 0) { ledcWrite(MOTOR_CH_A[id], pwm); ledcWrite(MOTOR_CH_B[id], 0); }
@@ -60,6 +97,7 @@ void runMotor(int id, int speed) {
 }
 
 void stopMotor(int id) {
+    updateMotorPos(id);
     ledcWrite(MOTOR_CH_A[id], 0);
     ledcWrite(MOTOR_CH_B[id], 0);
     motorJob[id].active = false;
@@ -70,8 +108,10 @@ void stopMotor(int id) {
 void checkMotorTimers() {
     uint32_t now = millis();
     for (int i = 0; i < 2; i++) {
-        if (motorJob[i].active && motorJob[i].endMs > 0 && now >= motorJob[i].endMs)
+        if (motorJob[i].active && motorJob[i].endMs > 0 && now >= motorJob[i].endMs) {
             stopMotor(i);
+            sendMotorDone(i, motorJob[i].qid);
+        }
     }
 }
 
@@ -119,11 +159,12 @@ void updateNeopixel() {
  * /motor_act
  *   speed    : PWM magnitude 0-1023
  *   position : on-time in ms; sign sets direction (neg = reverse)
+ *   isabs    : 1 = position is a target on the signed on-time counter
  *   isforever: 1 = run until next command stops it
- *   isabs    : ignored — no encoder; position is always treated as on-time
- * ponytail: isabs treated as rel — no encoder; true abs needs position feedback
+ * Every non-forever command ends with a position message carrying its qid.
  */
 void handleMotorAct(JsonDocument &doc) {
+    int qid = doc["qid"] | 0;
     JsonArray steppers = doc["motor"]["steppers"].as<JsonArray>();
     for (JsonObject s : steppers) {
         int id = s["stepperid"] | -1;
@@ -132,19 +173,30 @@ void handleMotorAct(JsonDocument &doc) {
         int  pos       = s["position"] | 0;
         bool isforever = (s["isforever"] | 0) != 0;
 
-        if (isforever) {
+        if (isforever && spd > 0) {
             int dir = (pos < 0) ? -1 : 1;  // position sign sets direction; default forward
-            motorJob[id] = { spd * dir, 0, true };
+            motorJob[id] = { spd * dir, 0, true, qid };
             runMotor(id, spd * dir);
-        } else if (pos == 0 && !isforever) {
-            stopMotor(id);
-        } else {
-            int      dir = (pos >= 0) ? 1 : -1;
-            uint32_t dur = (uint32_t)abs(pos);
-            motorJob[id] = { spd * dir, millis() + dur, true };
-            runMotor(id, spd * dir);
+            continue;
         }
+        updateMotorPos(id);
+        int32_t  delta = (s["isabs"] | 0) ? pos - motorPos[id] : pos;
+        uint32_t dur   = spd > 0 ? abs(delta) : 0;
+        int      run   = dur == 0 ? 0 : (delta > 0 ? spd : -spd);
+        // dur 0 (stop) still goes through checkMotorTimers, so the position follows the ack
+        motorJob[id] = { run, millis() + dur, true, qid };
+        runMotor(id, run);
     }
+}
+
+// /motor_get — current position of both motors
+void handleMotorGet(int qid) {
+    JsonDocument out;
+    JsonArray steppers = out["motor"]["steppers"].to<JsonArray>();
+    addStepper(steppers, 0);
+    addStepper(steppers, 1);
+    out["qid"] = qid;
+    reply(out);
 }
 
 /*
@@ -168,7 +220,7 @@ void handleLaserAct(JsonDocument &doc) {
             ledOn = val > 0;
         } else if (pin == 1 || pin == 2) {
             int id = pin - 1;
-            motorJob[id].active = false;
+            stopMotor(id);
             ledcWrite(MOTOR_CH_A[id], val);
             ledcWrite(MOTOR_CH_B[id], 0);
         } else if (pin == 3 || pin == 4) {
@@ -211,6 +263,42 @@ void handleLedarrAct(JsonDocument &doc) {
     }
 }
 
+/*
+ * /state_get — same field names as uc2-esp32
+ *   {"task":"/state_get","qid":1}   optional: "isBusy":1 or "heap":1
+ */
+void handleStateGet(JsonDocument &doc, int qid) {
+    JsonDocument out;
+    JsonObject st = out["state"].to<JsonObject>();
+    if (!doc["isBusy"].isNull()) {
+        st["isBusy"] = (motorJob[0].active || motorJob[1].active) ? 1 : 0;
+    } else if (!doc["heap"].isNull()) {
+        st["heap"] = ESP.getFreeHeap();
+    } else {
+        st["identifier_name"]   = "UC2_XIAO_Microscope";
+        st["identifier_id"]     = "V2.0";
+        st["identifier_date"]   = __DATE__ " " __TIME__;
+        st["identifier_author"] = "BD";
+        st["IDENTIFIER_NAME"]   = "uc2-esp";
+        st["configIsSet"]       = 0;
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        st["pindef"]            = "xiao_microscopy_board_c3";
+#else
+        st["pindef"]            = "xiao_microscopy_board_s3";
+#endif
+    }
+    out["qid"] = qid;
+    reply(out);
+}
+
+// Same ack as uc2-esp32: success follows the sign of qid
+void sendAck(int qid, bool known) {
+    JsonDocument out;
+    out["qid"]     = qid;
+    out["success"] = !known ? -1 : (qid > 0) - (qid < 0);
+    reply(out);
+}
+
 static String serialBuf;
 
 void processSerial() {
@@ -223,10 +311,16 @@ void processSerial() {
                 if (!deserializeJson(doc, serialBuf)) {
                     const char* task = doc["task"] | "";
                     int qid = doc["qid"] | 0;
-                    if      (strcmp(task, "/motor_act")  == 0) handleMotorAct(doc);
-                    else if (strcmp(task, "/ledarr_act") == 0) handleLedarrAct(doc);
-                    else if (strcmp(task, "/laser_act")  == 0) handleLaserAct(doc);
-                    Serial.printf("{\"task\":\"%s\",\"qid\":%d,\"return\":1}\n", task, qid);
+                    if      (strcmp(task, "/state_get") == 0) handleStateGet(doc, qid);
+                    else if (strcmp(task, "/motor_get") == 0) handleMotorGet(qid);
+                    else {
+                        bool known = true;
+                        if      (strcmp(task, "/motor_act")  == 0) handleMotorAct(doc);
+                        else if (strcmp(task, "/ledarr_act") == 0) handleLedarrAct(doc);
+                        else if (strcmp(task, "/laser_act")  == 0) handleLaserAct(doc);
+                        else known = false;
+                        sendAck(qid, known);
+                    }
                 }
             }
             serialBuf = "";
