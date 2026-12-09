@@ -47,9 +47,9 @@ struct MotorJob {
 };
 static MotorJob motorJob[2] = {};
 
-static const int MOTOR_CH_A[2] = { MOTOR_1_CH_A, MOTOR_2_CH_A };
-static const int MOTOR_CH_B[2] = { MOTOR_1_CH_B, MOTOR_2_CH_B };
-static const int MOTOR_DIR[2]  = { MOTOR_1_DIR,  MOTOR_2_DIR  };
+static const int MOTOR_PIN_A[2] = { MOTOR_1_IN1, MOTOR_2_IN1 };
+static const int MOTOR_PIN_B[2] = { MOTOR_1_IN2, MOTOR_2_IN2 };
+static const int MOTOR_DIR[2]   = { MOTOR_1_DIR, MOTOR_2_DIR  };
 
 // "position" is signed on-time in ms since boot (no encoders)
 static int32_t  motorPos[2]   = {};
@@ -90,16 +90,16 @@ void runMotor(int id, int speed) {
     updateMotorPos(id);
     speed = constrain(speed, -1023, 1023);
     int pwm = abs(speed);
-    if (speed * MOTOR_DIR[id] >= 0) { ledcWrite(MOTOR_CH_A[id], pwm); ledcWrite(MOTOR_CH_B[id], 0); }
-    else                            { ledcWrite(MOTOR_CH_A[id], 0);   ledcWrite(MOTOR_CH_B[id], pwm); }
+    if (speed * MOTOR_DIR[id] >= 0) { ledcWrite(MOTOR_PIN_A[id], pwm); ledcWrite(MOTOR_PIN_B[id], 0); }
+    else                            { ledcWrite(MOTOR_PIN_A[id], 0);   ledcWrite(MOTOR_PIN_B[id], pwm); }
     if (id == 0) motor1Speed = speed;
     else         motor2Speed = speed;
 }
 
 void stopMotor(int id) {
     updateMotorPos(id);
-    ledcWrite(MOTOR_CH_A[id], 0);
-    ledcWrite(MOTOR_CH_B[id], 0);
+    ledcWrite(MOTOR_PIN_A[id], 0);
+    ledcWrite(MOTOR_PIN_B[id], 0);
     motorJob[id].active = false;
     if (id == 0) motor1Speed = 0;
     else         motor2Speed = 0;
@@ -120,29 +120,29 @@ void checkMotorTimers() {
 // Servo pins double as laser 3/4. Both servo channels share one LEDC timer,
 // so the pair switches between 50 Hz servo mode and 1 kHz laser mode together.
 static bool servoPinsAsLaser = false;
-void setServo(int channel, int angle);
+void setServo(int pin, int angle);
 
 void setServoPinsLaserMode(bool laser) {
     if (servoPinsAsLaser == laser) return;
     servoPinsAsLaser = laser;
-    ledcSetup(SERVO_CH_1, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
-    ledcSetup(SERVO_CH_2, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
+    ledcChangeFrequency(SERVO_PIN_1, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
+    ledcChangeFrequency(SERVO_PIN_2, laser ? MOTOR_FREQ : SERVO_FREQ, laser ? MOTOR_RES : SERVO_RES);
     if (laser) {
-        ledcWrite(SERVO_CH_1, 0);
-        ledcWrite(SERVO_CH_2, 0);
+        ledcWrite(SERVO_PIN_1, 0);
+        ledcWrite(SERVO_PIN_2, 0);
     } else {
-        setServo(SERVO_CH_1, servo1Angle);
-        setServo(SERVO_CH_2, servo2Angle);
+        setServo(SERVO_PIN_1, servo1Angle);
+        setServo(SERVO_PIN_2, servo2Angle);
     }
 }
 
-void setServo(int channel, int angle) {
+void setServo(int pin, int angle) {
     setServoPinsLaserMode(false);
     angle = constrain(angle, 0, 180);
     long periodUs = 1000000L / SERVO_FREQ;
     long pulseUs  = map(angle, 0, 180, SERVO_US_MIN, SERVO_US_MAX);
     long duty     = (pulseUs * ((1 << SERVO_RES) - 1)) / periodUs;
-    ledcWrite(channel, (uint32_t)duty);
+    ledcWrite(pin, (uint32_t)duty);
 }
 
 // --- NeoPixel ---
@@ -221,11 +221,11 @@ void handleLaserAct(JsonDocument &doc) {
         } else if (pin == 1 || pin == 2) {
             int id = pin - 1;
             stopMotor(id);
-            ledcWrite(MOTOR_CH_A[id], val);
-            ledcWrite(MOTOR_CH_B[id], 0);
+            ledcWrite(MOTOR_PIN_A[id], val);
+            ledcWrite(MOTOR_PIN_B[id], 0);
         } else if (pin == 3 || pin == 4) {
             setServoPinsLaserMode(true);
-            ledcWrite(pin == 3 ? SERVO_CH_1 : SERVO_CH_2, val);
+            ledcWrite(pin == 3 ? SERVO_PIN_1 : SERVO_PIN_2, val);
         }
     }
 }
@@ -363,8 +363,8 @@ void handleMotor() {
 void handleServo() {
     int n = server.arg("n").toInt();
     int a = server.arg("angle").toInt();
-    if (n == 1) { servo1Angle = a; setServo(SERVO_CH_1, a); }
-    if (n == 2) { servo2Angle = a; setServo(SERVO_CH_2, a); }
+    if (n == 1) { servo1Angle = a; setServo(SERVO_PIN_1, a); }
+    if (n == 2) { servo2Angle = a; setServo(SERVO_PIN_2, a); }
     server.send(200, "text/plain", "Servo " + String(n) + " angle=" + String(a));
 }
 
@@ -436,14 +436,14 @@ void setup() {
     strip.setBrightness(255);
     strip.clear();
     strip.show();
-    ledcSetup(MOTOR_1_CH_A, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_1_IN1, MOTOR_1_CH_A);
-    ledcSetup(MOTOR_1_CH_B, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_1_IN2, MOTOR_1_CH_B);
-    ledcSetup(MOTOR_2_CH_A, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_2_IN1, MOTOR_2_CH_A);
-    ledcSetup(MOTOR_2_CH_B, MOTOR_FREQ, MOTOR_RES); ledcAttachPin(MOTOR_2_IN2, MOTOR_2_CH_B);
-    ledcSetup(SERVO_CH_1, SERVO_FREQ, SERVO_RES); ledcAttachPin(SERVO_PIN_1, SERVO_CH_1);
-    ledcSetup(SERVO_CH_2, SERVO_FREQ, SERVO_RES); ledcAttachPin(SERVO_PIN_2, SERVO_CH_2);
-    setServo(SERVO_CH_1, 90);
-    setServo(SERVO_CH_2, 90);
+    ledcAttach(MOTOR_1_IN1, MOTOR_FREQ, MOTOR_RES);
+    ledcAttach(MOTOR_1_IN2, MOTOR_FREQ, MOTOR_RES);
+    ledcAttach(MOTOR_2_IN1, MOTOR_FREQ, MOTOR_RES);
+    ledcAttach(MOTOR_2_IN2, MOTOR_FREQ, MOTOR_RES);
+    ledcAttach(SERVO_PIN_1, SERVO_FREQ, SERVO_RES);
+    ledcAttach(SERVO_PIN_2, SERVO_FREQ, SERVO_RES);
+    setServo(SERVO_PIN_1, 90);
+    setServo(SERVO_PIN_2, 90);
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
 #if STA_MODE
     WiFi.mode(WIFI_STA);
